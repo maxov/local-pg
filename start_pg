@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+SCRIPT_DIR="$(dirname "$0")"
+echo "Starting PostgreSQL in $SCRIPT_DIR/data"
+nix-shell -p postgresql --run "pg_ctl start -D $SCRIPT_DIR/data -l $SCRIPT_DIR/server.log"
