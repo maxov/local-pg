@@ -1,4 +1,0 @@
-#!/usr/bin/env bash
-SCRIPT_DIR="$(dirname "$0")"
-echo "Stopping PostgreSQL in $SCRIPT_DIR/data"
-nix-shell -p postgresql --run "pg_ctl stop -D $SCRIPT_DIR/data"
