@@ -12,25 +12,59 @@ done
 SCRIPT_DIR="$(cd -P "$(dirname "$SCRIPT_PATH")" && pwd)"
 PG_PROFILE="$SCRIPT_DIR/.nix/pg"
 PG_CTL="$PG_PROFILE/bin/pg_ctl"
+CREATEDB="$PG_PROFILE/bin/createdb"
+DROPDB="$PG_PROFILE/bin/dropdb"
+PSQL="$PG_PROFILE/bin/psql"
 
-if [ "$#" -ne 1 ]; then
-  echo "Usage: $(basename "$0") {start|stop|status|tail}"
+SNAP_PREFIX="__snap_"
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") <command> [args]
+
+Server:
+  start                  Start PostgreSQL
+  stop                   Stop PostgreSQL
+  status                 Check if PostgreSQL is running
+  tail                   Tail the server log
+
+Snapshots:
+  snap  <db> [name]      Snapshot a database (default name: timestamp)
+  restore <db> <name>    Restore a database from a snapshot
+  snaps [db]             List snapshots (optionally filter by database)
+  rmsnap <db> <name>     Delete a snapshot
+  rmsnaps <db>           Delete all snapshots for a database
+EOF
   exit 1
+}
+
+if [ "$#" -lt 1 ]; then
+  usage
 fi
 
 ACTION="$1"
-case "$ACTION" in
-  start|stop|status|tail) ;;
-  *)
-    echo "Usage: $(basename "$0") {start|stop|status|tail}"
-    exit 1
-    ;;
-esac
+shift
 
 if [ ! -x "$PG_CTL" ]; then
   echo "Installing PostgreSQL 18 into local Nix profile: $PG_PROFILE"
   nix profile install --profile "$PG_PROFILE" nixpkgs#postgresql_18
 fi
+
+# Terminate all connections to a database so we can copy/drop it
+terminate_connections() {
+  local db="$1"
+  "$PSQL" -d postgres -qc "
+    SELECT pg_terminate_backend(pid)
+    FROM pg_stat_activity
+    WHERE datname = '$db' AND pid <> pg_backend_pid();
+  " > /dev/null 2>&1 || true
+}
+
+snap_name() {
+  local db="$1"
+  local name="$2"
+  echo "${SNAP_PREFIX}${db}_${name}"
+}
 
 case "$ACTION" in
   start)
@@ -46,5 +80,115 @@ case "$ACTION" in
     ;;
   tail)
     tail -f "$SCRIPT_DIR/server.log"
+    ;;
+
+  snap)
+    if [ "$#" -lt 1 ]; then
+      echo "Usage: $(basename "$0") snap <db> [name]"
+      exit 1
+    fi
+    db="$1"
+    name="${2:-$(date +%Y%m%d_%H%M%S)}"
+    full="$(snap_name "$db" "$name")"
+
+    # Drop existing snapshot with same name if it exists
+    "$DROPDB" --if-exists "$full" 2>/dev/null
+    terminate_connections "$db"
+    "$CREATEDB" -T "$db" "$full"
+    echo "Snapshot created: $name"
+    ;;
+
+  restore)
+    if [ "$#" -lt 2 ]; then
+      echo "Usage: $(basename "$0") restore <db> <name>"
+      exit 1
+    fi
+    db="$1"
+    name="$2"
+    full="$(snap_name "$db" "$name")"
+
+    # Check snapshot exists
+    if ! "$PSQL" -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname = '$full'" | grep -q 1; then
+      echo "Snapshot '$name' not found for database '$db'"
+      echo "Available snapshots:"
+      "$PSQL" -d postgres -tAc "SELECT datname FROM pg_database WHERE datname LIKE '${SNAP_PREFIX}${db}_%' ORDER BY datname"  \
+        | sed "s/${SNAP_PREFIX}${db}_/  /g"
+      exit 1
+    fi
+
+    terminate_connections "$db"
+    "$DROPDB" "$db"
+    "$CREATEDB" -T "$full" "$db"
+    echo "Restored '$db' from snapshot '$name'"
+    ;;
+
+  snaps)
+    db="${1:-}"
+    if [ -n "$db" ]; then
+      prefix="${SNAP_PREFIX}${db}_"
+      snapshots=$("$PSQL" -d postgres -tAc "SELECT datname FROM pg_database WHERE datname LIKE '${prefix}%' ORDER BY datname")
+      if [ -z "$snapshots" ]; then
+        echo "No snapshots for '$db'"
+        exit 0
+      fi
+      echo "$snapshots" | while read -r line; do
+        echo "  ${line#$prefix}"
+      done
+    else
+      found_any=false
+      while IFS= read -r db; do
+        [ -z "$db" ] && continue
+        prefix="${SNAP_PREFIX}${db}_"
+        db_snaps=$("$PSQL" -d postgres -tAc "SELECT datname FROM pg_database WHERE datname LIKE '${prefix}%' ORDER BY datname")
+        if [ -n "$db_snaps" ]; then
+          found_any=true
+          while IFS= read -r snap; do
+            echo "  ${db}/${snap#$prefix}"
+          done <<< "$db_snaps"
+        fi
+      done < <("$PSQL" -d postgres -tAc "SELECT datname FROM pg_database WHERE datname NOT LIKE '${SNAP_PREFIX}%' ORDER BY datname")
+      if [ "$found_any" = false ]; then
+        echo "No snapshots found"
+      fi
+    fi
+    ;;
+
+  rmsnap)
+    if [ "$#" -lt 2 ]; then
+      echo "Usage: $(basename "$0") rmsnap <db> <name>"
+      exit 1
+    fi
+    db="$1"
+    name="$2"
+    full="$(snap_name "$db" "$name")"
+    if ! "$PSQL" -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname = '$full'" | grep -q 1; then
+      echo "Snapshot '$name' not found for database '$db'"
+      exit 1
+    fi
+    "$DROPDB" "$full"
+    echo "Deleted snapshot: $name"
+    ;;
+
+  rmsnaps)
+    if [ "$#" -lt 1 ]; then
+      echo "Usage: $(basename "$0") rmsnaps <db>"
+      exit 1
+    fi
+    db="$1"
+    snapshots=$("$PSQL" -d postgres -tAc "SELECT datname FROM pg_database WHERE datname LIKE '${SNAP_PREFIX}${db}_%' ORDER BY datname")
+    if [ -z "$snapshots" ]; then
+      echo "No snapshots found for '$db'"
+      exit 0
+    fi
+    count=$(echo "$snapshots" | wc -l | tr -d ' ')
+    echo "Deleting $count snapshot(s) for '$db'..."
+    echo "$snapshots" | while read -r snap; do
+      "$DROPDB" "$snap"
+    done
+    echo "Done"
+    ;;
+
+  *)
+    usage
     ;;
 esac
