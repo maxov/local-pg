@@ -27,6 +27,7 @@ Server:
   stop                   Stop PostgreSQL
   status                 Check if PostgreSQL is running
   tail                   Tail the server log
+  admin [db]             Open psql as the local admin (default database: postgres)
 
 Snapshots:
   snap  <db> [name]      Snapshot a database (default name: timestamp)
@@ -80,6 +81,21 @@ case "$ACTION" in
     ;;
   tail)
     tail -f "$SCRIPT_DIR/server.log"
+    ;;
+  admin)
+    if [ "$#" -gt 1 ]; then
+      echo "Usage: $(basename "$0") admin [db]" >&2
+      exit 1
+    fi
+    pid_file="$SCRIPT_DIR/data/postmaster.pid"
+    if [ ! -r "$pid_file" ]; then
+      echo "Local PostgreSQL is not running. Start it with $(basename "$0") start." >&2
+      exit 1
+    fi
+    # The running cluster records its port and first socket directory on lines 4 and 5.
+    port="$(sed -n '4p' "$pid_file")"
+    socket_dir="$(sed -n '5p' "$pid_file")"
+    exec "$PSQL" -h "${socket_dir:-localhost}" -p "$port" -U "$(id -un)" -d "${1:-postgres}"
     ;;
 
   snap)
